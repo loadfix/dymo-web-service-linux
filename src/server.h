@@ -15,6 +15,11 @@ typedef struct {
     const char *log_dir;         // where to capture PrintLabel payloads
     bool capture_payloads;       // write label.xml / labelSet.xml / label-*.png
 
+    // Capture directories older than this many days are removed before a
+    // new capture is written. Captures hold customer data (names, addresses)
+    // so they must not accumulate forever. 0 disables pruning. Default: 7.
+    int capture_retention_days;
+
     // Comma-separated list of origins allowed for CORS. Default:
     // "https://www.cellartracker.com". Requests with an Origin header not in
     // this list get no CORS response headers (browsers block the request).

@@ -8,16 +8,14 @@
 // Python's uvicorn produces.
 //
 // Threading model: one OS thread per accepted connection, detached. Each
-// thread handles exactly one HTTP request/response then closes. The worker
-// count is implicitly bounded by the listen backlog (128) and by how fast
-// the render/print pipeline runs.
+// thread handles exactly one HTTP request/response then closes. The number
+// of live workers is capped (MAX_WORKERS) and every socket carries a
+// read/write timeout, so an idle or slow client cannot pin a thread forever.
 
 #include "tls_server.h"
 #include "http.h"
 #include "log.h"
-#include "render.h"
-#include "printing.h"
-#include "xml_parse.h"
+#include "print_job.h"
 
 #include <tls.h>
 
@@ -27,57 +25,51 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
-// Body cap for /PrintLabel. Matches server.c. Also caps total bytes we buffer
-// per connection — anything larger is rejected with 413.
+// Physical cap on bytes we buffer per connection. The configured
+// cfg->max_body_bytes (default 256 KiB) is applied on top of this; whichever
+// is smaller wins, and anything larger is rejected with 413.
 #define MAX_BODY_BYTES (512 * 1024)
 #define MAX_HEADER_BYTES (16 * 1024)
-#define READ_TIMEOUT_SEC 10
+// Per-socket read/write timeout. A client that connects and goes quiet
+// (or trickles bytes) is dropped after this long without progress.
+#define IO_TIMEOUT_SEC 10
+// Upper bound on concurrently live connection threads. Each one holds a
+// ~528 KiB buffer plus its stack; a label batch is a few sequential
+// requests, so a small number is plenty. Excess connections are closed
+// at accept time.
+#define MAX_WORKERS 16
 
-// --- File helpers --------------------------------------------------------
-
-// Best-effort write of `data` (NUL-terminated) to capture_dir/fname. Uses
-// O_CREAT|O_EXCL|O_NOFOLLOW so a pre-planted symlink can't redirect the
-// write; since capture_dir is timestamp+microseconds unique, the file
-// shouldn't already exist.
-static void dump_to_capture_file(const char *capture_dir, const char *fname,
-                                 const char *data) {
-    if (!data) return;
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/%s", capture_dir, fname);
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    size_t remaining = strlen(data);
-    const char *p = data;
-    while (remaining > 0) {
-        ssize_t n = write(fd, p, remaining);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        p += n;
-        remaining -= (size_t)n;
-    }
-    close(fd);
-}
+static int g_live_workers = 0;
 
 // --- Connection helpers ---------------------------------------------------
 
 typedef struct {
     struct tls *ctx;
+    time_t deadline;  // wall-clock time after which the connection is abandoned
     char read_buf[MAX_HEADER_BYTES + MAX_BODY_BYTES + 1];
     size_t read_len;
 } conn_t;
 
+// libtls reports a socket timeout (SO_RCVTIMEO/SO_SNDTIMEO firing, errno
+// EAGAIN) as TLS_WANT_POLLIN/POLLOUT, exactly as it would for a non-blocking
+// socket. Every WANT_* retry loop therefore checks the connection deadline
+// so a peer that never sends (or never reads) is dropped instead of spinning.
+// Returns true when the request has run out of time.
+static bool conn_expired(const conn_t *conn) {
+    return time(NULL) > conn->deadline;
+}
+
 // Read at least `min` more bytes into conn->read_buf. Returns bytes now
-// buffered, or -1 on error/EOF. Blocks via tls_read (may return TLS_WANT_*).
+// buffered, or -1 on error/EOF/timeout.
 static ssize_t conn_read_more(conn_t *conn, size_t min_additional) {
     size_t target = conn->read_len + min_additional;
     if (target > sizeof(conn->read_buf) - 1) return -1;
@@ -86,7 +78,10 @@ static ssize_t conn_read_more(conn_t *conn, size_t min_additional) {
         ssize_t n = tls_read(conn->ctx,
                              conn->read_buf + conn->read_len,
                              sizeof(conn->read_buf) - 1 - conn->read_len);
-        if (n == TLS_WANT_POLLIN || n == TLS_WANT_POLLOUT) continue;
+        if (n == TLS_WANT_POLLIN || n == TLS_WANT_POLLOUT) {
+            if (conn_expired(conn)) return -1;
+            continue;
+        }
         if (n <= 0) return -1;
         conn->read_len += (size_t)n;
     }
@@ -110,7 +105,10 @@ static ssize_t read_until_headers(conn_t *conn) {
         ssize_t n = tls_read(conn->ctx,
                              conn->read_buf + conn->read_len,
                              sizeof(conn->read_buf) - 1 - conn->read_len);
-        if (n == TLS_WANT_POLLIN || n == TLS_WANT_POLLOUT) continue;
+        if (n == TLS_WANT_POLLIN || n == TLS_WANT_POLLOUT) {
+            if (conn_expired(conn)) return -1;
+            continue;
+        }
         if (n <= 0) return -1;
         conn->read_len += (size_t)n;
     }
@@ -145,11 +143,91 @@ static int conn_write_all(conn_t *conn, const void *buf, size_t len) {
     const char *p = buf;
     while (len > 0) {
         ssize_t n = tls_write(conn->ctx, p, len);
-        if (n == TLS_WANT_POLLIN || n == TLS_WANT_POLLOUT) continue;
+        if (n == TLS_WANT_POLLIN || n == TLS_WANT_POLLOUT) {
+            if (conn_expired(conn)) return -1;
+            continue;
+        }
         if (n < 0) return -1;
         p += n;
         len -= (size_t)n;
     }
+    return 0;
+}
+
+// Bounded formatted append into a fixed buffer. `*off` is advanced only when
+// the whole formatted string fit; on overflow it is left untouched and -1 is
+// returned. This replaces the earlier `off += snprintf(...)` chain, which
+// accepted snprintf's would-be length: an attacker-sized header pushed `off`
+// past the buffer and the next call computed `sizeof(buf) - off` as a wrapped
+// size_t, writing past the end of the stack buffer.
+__attribute__((format(printf, 4, 5)))
+static int buf_appendf(char *buf, size_t cap, size_t *off, const char *fmt, ...) {
+    if (*off >= cap) return -1;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *off, cap - *off, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap - *off) return -1;
+    *off += (size_t)n;
+    return 0;
+}
+
+// Format the complete HTTP/1.1 response header block into buf[0..cap).
+// *off is left at the end of the headers. Returns 0 on success, -1 if the
+// headers did not fit (buf is never written past cap). Pure and
+// connection-free so it can be unit-tested directly for the overflow that
+// the old snprintf-return chain allowed; see tests/test_response_head.c.
+static int format_response_head(char *buf, size_t cap, size_t *off,
+                                int code, const char *status_text,
+                                const char *origin, size_t origin_len,
+                                bool origin_allowed_flag,
+                                bool is_preflight,
+                                const char *acrh, size_t acrh_len,
+                                const char *ctype, size_t body_len) {
+    *off = 0;
+
+    char date[64];
+    time_t now = time(NULL);
+    struct tm gmt;
+    gmtime_r(&now, &gmt);
+    strftime(date, sizeof(date), "%a, %d %b %Y %H:%M:%S GMT", &gmt);
+
+    if (buf_appendf(buf, cap, off,
+                    "HTTP/1.1 %d %s\r\n"
+                    "Date: %s\r\n"
+                    "Server: dymo-web-service\r\n",
+                    code, status_text, date) != 0) return -1;
+
+    if (origin_allowed_flag) {
+        if (buf_appendf(buf, cap, off,
+                        "Access-Control-Allow-Origin: %.*s\r\n"
+                        "Access-Control-Allow-Credentials: true\r\n"
+                        "Vary: Origin\r\n",
+                        (int)origin_len, origin) != 0) return -1;
+        if (is_preflight) {
+            // Echo the requested headers only when they look like a browser
+            // preflight; a raw client can send any Origin, so never reflect
+            // an oversized value.
+            const char *allow_hdrs = "Content-Type";
+            size_t allow_len = strlen(allow_hdrs);
+            if (acrh && acrh_len > 0 && acrh_len <= DYMO_MAX_ACRH_ECHO) {
+                allow_hdrs = acrh;
+                allow_len = acrh_len;
+            }
+            if (buf_appendf(buf, cap, off,
+                            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                            "Access-Control-Allow-Headers: %.*s\r\n"
+                            "Access-Control-Allow-Private-Network: true\r\n"
+                            "Access-Control-Allow-Local-Network: true\r\n"
+                            "Access-Control-Max-Age: 600\r\n",
+                            (int)allow_len, allow_hdrs) != 0) return -1;
+        }
+    }
+    if (ctype) {
+        if (buf_appendf(buf, cap, off, "Content-Type: %s\r\n", ctype) != 0) return -1;
+    }
+    if (buf_appendf(buf, cap, off,
+                    "Content-Length: %zu\r\n\r\n", body_len) != 0) return -1;
     return 0;
 }
 
@@ -168,48 +246,19 @@ static int write_response(conn_t *conn,
                           const char *ctype,
                           const void *body, size_t body_len) {
     char buf[8192];
-    int off = 0;
-
-    char date[64];
-    time_t now = time(NULL);
-    struct tm gmt;
-    gmtime_r(&now, &gmt);
-    strftime(date, sizeof(date), "%a, %d %b %Y %H:%M:%S GMT", &gmt);
-
-    off += snprintf(buf + off, sizeof(buf) - off,
-                    "HTTP/1.1 %d %s\r\n"
-                    "Date: %s\r\n"
-                    "Server: dymo-web-service\r\n",
-                    code, status_text, date);
-
-    if (origin_allowed_flag) {
-        off += snprintf(buf + off, sizeof(buf) - off,
-                        "Access-Control-Allow-Origin: %.*s\r\n"
-                        "Access-Control-Allow-Credentials: true\r\n"
-                        "Vary: Origin\r\n",
-                        (int)origin_len, origin);
-        if (is_preflight) {
-            off += snprintf(buf + off, sizeof(buf) - off,
-                            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                            "Access-Control-Allow-Headers: %.*s\r\n"
-                            "Access-Control-Allow-Private-Network: true\r\n"
-                            "Access-Control-Allow-Local-Network: true\r\n"
-                            "Access-Control-Max-Age: 600\r\n",
-                            acrh_len > 0 ? (int)acrh_len : (int)strlen("Content-Type"),
-                            acrh_len > 0 ? acrh : "Content-Type");
-        }
-    }
-    if (ctype) {
-        off += snprintf(buf + off, sizeof(buf) - off, "Content-Type: %s\r\n", ctype);
-    }
-    off += snprintf(buf + off, sizeof(buf) - off,
-                    "Content-Length: %zu\r\n\r\n", body_len);
+    size_t off = 0;
     (void)cfg;
 
-    if (off < 0 || (size_t)off >= sizeof(buf)) return -1;
+    if (format_response_head(buf, sizeof(buf), &off, code, status_text,
+                             origin, origin_len, origin_allowed_flag,
+                             is_preflight, acrh, acrh_len, ctype, body_len) != 0) {
+        LOG_WARN("response headers too large for %d %s; dropping connection",
+                 code, status_text);
+        return -1;
+    }
 
     // Single write: header + body in one coalesced buffer.
-    if (body_len > 0 && (size_t)off + body_len <= sizeof(buf)) {
+    if (body_len > 0 && off + body_len <= sizeof(buf)) {
         memcpy(buf + off, body, body_len);
         return conn_write_all(conn, buf, off + body_len);
     }
@@ -219,23 +268,6 @@ static int write_response(conn_t *conn,
     return 0;
 }
 
-// --- Origin allowlist (duplicated from server.c for now) ------------------
-
-static bool origin_in_list(const char *allowlist, const char *o, size_t olen) {
-    if (!allowlist || !*allowlist || olen == 0) return false;
-    const char *p = allowlist;
-    while (*p) {
-        while (*p == ' ' || *p == '\t' || *p == ',') p++;
-        const char *start = p;
-        while (*p && *p != ',') p++;
-        const char *end = p;
-        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
-        size_t len = (size_t)(end - start);
-        if (len == olen && memcmp(start, o, olen) == 0) return true;
-    }
-    return false;
-}
-
 // --- HTTP request dispatch ------------------------------------------------
 
 static const char *status_phrase(int code) {
@@ -243,6 +275,7 @@ static const char *status_phrase(int code) {
         case 200: return "OK";
         case 204: return "No Content";
         case 400: return "Bad Request";
+        case 403: return "Forbidden";
         case 404: return "Not Found";
         case 413: return "Payload Too Large";
         case 500: return "Internal Server Error";
@@ -283,10 +316,10 @@ static int parse_request_line(const char *buf, size_t len,
 static int handle_request(conn_t *conn, const server_cfg_t *cfg,
                           const parsed_req_t *req, const char *body,
                           size_t body_len) {
-    bool origin_allowed = false;
+    bool origin_ok = false;
     if (req->origin_len > 0 &&
-        origin_in_list(cfg->allowed_origins, req->origin, req->origin_len)) {
-        origin_allowed = true;
+        origin_allowed(cfg->allowed_origins, req->origin, req->origin_len)) {
+        origin_ok = true;
     }
 
     bool is_options = req->method_len == 7 &&
@@ -301,7 +334,7 @@ static int handle_request(conn_t *conn, const server_cfg_t *cfg,
         LOG_INFO("OPTIONS %.*s", (int)req->uri_len, req->uri);
         return write_response(conn, cfg, 204, status_phrase(204),
                               req->origin, req->origin_len,
-                              origin_allowed, true,
+                              origin_ok, true,
                               req->acrh, req->acrh_len,
                               NULL, NULL, 0);
     }
@@ -317,21 +350,21 @@ static int handle_request(conn_t *conn, const server_cfg_t *cfg,
         const char *b = "DYMO Web Service (Linux emulator, C, libtls)";
         return write_response(conn, cfg, 200, status_phrase(200),
                               req->origin, req->origin_len,
-                              origin_allowed, false, NULL, 0,
+                              origin_ok, false, NULL, 0,
                               "text/plain; charset=utf-8", b, strlen(b));
     }
     if (is_get && ul == strlen("/DYMO/DLS/Printing/Check") &&
         memcmp(uri, "/DYMO/DLS/Printing/Check", ul) == 0) {
         return write_response(conn, cfg, 200, status_phrase(200),
                               req->origin, req->origin_len,
-                              origin_allowed, false, NULL, 0,
+                              origin_ok, false, NULL, 0,
                               "text/plain; charset=utf-8", "true", 4);
     }
     if (is_get && ul == strlen("/DYMO/DLS/Printing/StatusConnected") &&
         memcmp(uri, "/DYMO/DLS/Printing/StatusConnected", ul) == 0) {
         return write_response(conn, cfg, 200, status_phrase(200),
                               req->origin, req->origin_len,
-                              origin_allowed, false, NULL, 0,
+                              origin_ok, false, NULL, 0,
                               "text/plain; charset=utf-8", "true", 4);
     }
     if (is_get && ul == strlen("/DYMO/DLS/Printing/GetPrinters") &&
@@ -352,81 +385,39 @@ static int handle_request(conn_t *conn, const server_cfg_t *cfg,
             "</Printers>\n", name, name);
         return write_response(conn, cfg, 200, status_phrase(200),
                               req->origin, req->origin_len,
-                              origin_allowed, false, NULL, 0,
+                              origin_ok, false, NULL, 0,
                               "application/xml", xml, (size_t)n);
+    }
+    // A browser always sends Origin on a cross-site POST. If it is present
+    // and not allowlisted, refuse before touching the body: a form-encoded
+    // POST needs no preflight, so CORS headers alone would let any page
+    // print (the browser would merely hide the response). Requests with no
+    // Origin (curl, local tooling) are unaffected.
+    if (is_post && req->origin_len > 0 && !origin_ok) {
+        LOG_WARN("refusing POST %.*s from origin %.*s (not in allowlist)",
+                 (int)ul, uri, (int)req->origin_len, req->origin);
+        const char *msg = "origin not allowed\n";
+        return write_response(conn, cfg, 403, status_phrase(403),
+                              req->origin, req->origin_len,
+                              false, false, NULL, 0,
+                              "text/plain; charset=utf-8", msg, strlen(msg));
     }
     if (is_post && ul == strlen("/DYMO/DLS/Printing/RenderLabel") &&
         memcmp(uri, "/DYMO/DLS/Printing/RenderLabel", ul) == 0) {
         // Empty body — the framework doesn't parse it.
         return write_response(conn, cfg, 200, status_phrase(200),
                               req->origin, req->origin_len,
-                              origin_allowed, false, NULL, 0,
+                              origin_ok, false, NULL, 0,
                               "text/plain; charset=utf-8", "", 0);
     }
     if (is_post && ul == strlen("/DYMO/DLS/Printing/PrintLabel") &&
         memcmp(uri, "/DYMO/DLS/Printing/PrintLabel", ul) == 0) {
-        char *printer = form_get(body, body_len, "printerName");
-        char *label_xml = form_get(body, body_len, "labelXml");
-        char *set_xml = form_get(body, body_len, "labelSetXml");
-
-        // Capture to disk if enabled.
-        char capture_dir[512];
-        capture_dir[0] = '\0';
-        if (cfg->capture_payloads && cfg->log_dir) {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            struct tm tm;
-            localtime_r(&ts.tv_sec, &tm);
-            char stamp[32];
-            strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm);
-            snprintf(capture_dir, sizeof(capture_dir),
-                     "%s/printlabel-%s-%06ld", cfg->log_dir, stamp,
-                     (long)(ts.tv_nsec / 1000));
-            mkdir(cfg->log_dir, 0750);
-            if (mkdir(capture_dir, 0700) != 0) {
-                LOG_WARN("mkdir %s: %s", capture_dir, strerror(errno));
-                capture_dir[0] = '\0';
-            } else {
-                // dump files — best-effort; diagnostic captures, not critical
-                // path for the print itself.
-                dump_to_capture_file(capture_dir, "label.xml", label_xml);
-                dump_to_capture_file(capture_dir, "labelSet.xml", set_xml);
-                dump_to_capture_file(capture_dir, "printerName.txt", printer);
-            }
-        }
-
-        bool ok = false;
-        if (label_xml && set_xml && capture_dir[0]) {
-            label_t *lab = parse_label_xml(label_xml, strlen(label_xml));
-            label_set_t *set = parse_label_set_xml(set_xml, strlen(set_xml));
-            if (lab && set) {
-                char **paths = NULL;
-                size_t n = 0;
-                if (render_all(lab, set, capture_dir, &paths, &n) == 0 && n > 0) {
-                    bool all_ok = true;
-                    for (size_t i = 0; i < n; i++) {
-                        if (print_label_png(paths[i], cfg->printer_name) != 0)
-                            all_ok = false;
-                        else
-                            LOG_INFO("printed %s", paths[i]);
-                        free(paths[i]);
-                    }
-                    free(paths);
-                    ok = all_ok;
-                }
-            }
-            if (lab) label_free(lab);
-            if (set) label_set_free(set);
-        }
-        free(printer);
-        free(label_xml);
-        free(set_xml);
-
+        bool ok = print_job_run(cfg, body, body_len);
         const char *body_out = ok ? "true" : "false";
         int code = ok ? 200 : 500;
         return write_response(conn, cfg, code, status_phrase(code),
                               req->origin, req->origin_len,
-                              origin_allowed, false, NULL, 0,
+                              origin_ok, false, NULL, 0,
                               "text/plain; charset=utf-8",
                               body_out, strlen(body_out));
     }
@@ -434,7 +425,7 @@ static int handle_request(conn_t *conn, const server_cfg_t *cfg,
     const char *nf = "Not found";
     return write_response(conn, cfg, 404, status_phrase(404),
                           req->origin, req->origin_len,
-                          origin_allowed, false, NULL, 0,
+                          origin_ok, false, NULL, 0,
                           "text/plain", nf, strlen(nf));
 }
 
@@ -448,11 +439,15 @@ typedef struct {
 static void *worker(void *a) {
     worker_arg_t *wa = (worker_arg_t *)a;
     conn_t conn = {0};
+    // Whole-request budget: handshake + headers + body + response. Each
+    // individual socket op is additionally bounded by IO_TIMEOUT_SEC.
+    conn.deadline = time(NULL) + 3 * IO_TIMEOUT_SEC;
 
     if (tls_accept_socket(wa->listen_ctx, &conn.ctx, wa->client_fd) != 0) {
         LOG_WARN("tls_accept_socket: %s", tls_error(wa->listen_ctx));
         close(wa->client_fd);
         free(wa);
+        __atomic_fetch_sub(&g_live_workers, 1, __ATOMIC_SEQ_CST);
         return NULL;
     }
 
@@ -461,7 +456,9 @@ static void *worker(void *a) {
     // on first read/write.
     int hs;
     while ((hs = tls_handshake(conn.ctx)) == TLS_WANT_POLLIN ||
-           hs == TLS_WANT_POLLOUT) { /* spin */ }
+           hs == TLS_WANT_POLLOUT) {
+        if (conn_expired(&conn)) { hs = -1; break; }
+    }
     if (hs != 0) {
         LOG_WARN("tls_handshake: %s", tls_error(conn.ctx));
         goto done;
@@ -493,7 +490,9 @@ static void *worker(void *a) {
     const char *body_ptr = NULL;
     size_t body_len = 0;
     if (req.content_length > 0) {
-        if (req.content_length > MAX_BODY_BYTES) {
+        size_t cap = wa->cfg->max_body_bytes < (size_t)MAX_BODY_BYTES
+                     ? wa->cfg->max_body_bytes : (size_t)MAX_BODY_BYTES;
+        if ((unsigned long)req.content_length > cap) {
             const char *msg = "body too large\n";
             write_response(&conn, wa->cfg, 413, status_phrase(413),
                            NULL, 0, false, false, NULL, 0,
@@ -517,11 +516,14 @@ done:
         // libtls close is two-phase; spin on WANT_*.
         int rc;
         while ((rc = tls_close(conn.ctx)) == TLS_WANT_POLLIN ||
-               rc == TLS_WANT_POLLOUT) {}
+               rc == TLS_WANT_POLLOUT) {
+            if (conn_expired(&conn)) break;
+        }
         tls_free(conn.ctx);
     }
     close(wa->client_fd);
     free(wa);
+    __atomic_fetch_sub(&g_live_workers, 1, __ATOMIC_SEQ_CST);
     return NULL;
 }
 
@@ -604,10 +606,26 @@ int tls_server_run(const server_cfg_t *cfg, volatile int *running) {
             continue;
         }
 
+        // Bound the number of live connection threads. Beyond the cap we
+        // drop the connection at accept time rather than queue it; a label
+        // batch is a few sequential requests and never needs this many.
+        if (__atomic_load_n(&g_live_workers, __ATOMIC_SEQ_CST) >= MAX_WORKERS) {
+            LOG_WARN("too many concurrent HTTPS connections (%d); dropping one",
+                     MAX_WORKERS);
+            close(cfd);
+            continue;
+        }
+
         // Per-connection: blocking IO again (inside libtls). TCP_NODELAY off —
         // we want Nagle to coalesce if anything.
         int zero = 0;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &zero, sizeof(zero));
+        // Read/write timeouts so a silent or trickling peer cannot hold a
+        // worker thread (and its buffer) indefinitely. libtls surfaces the
+        // timeout as a read/write error and the worker closes.
+        struct timeval tv = { .tv_sec = IO_TIMEOUT_SEC, .tv_usec = 0 };
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
         worker_arg_t *wa = malloc(sizeof(*wa));
         if (!wa) { close(cfd); continue; }
@@ -615,6 +633,7 @@ int tls_server_run(const server_cfg_t *cfg, volatile int *running) {
         wa->client_fd = cfd;
         wa->cfg = cfg;
 
+        __atomic_fetch_add(&g_live_workers, 1, __ATOMIC_SEQ_CST);
         pthread_t th;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
@@ -623,6 +642,7 @@ int tls_server_run(const server_cfg_t *cfg, volatile int *running) {
             LOG_WARN("pthread_create: %s", strerror(errno));
             close(cfd);
             free(wa);
+            __atomic_fetch_sub(&g_live_workers, 1, __ATOMIC_SEQ_CST);
         }
         pthread_attr_destroy(&attr);
     }

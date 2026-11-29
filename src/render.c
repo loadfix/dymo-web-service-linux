@@ -54,14 +54,29 @@ static PangoFontDescription *make_font_desc(const char *family, double size_pt,
 // Text rendering with ShrinkToFit
 // ----------------------------------------------------------------------------
 
+// Limits on what one object may ask the renderer to do. Both the label XML
+// and the record values come from the network, so every dimension and string
+// length is clamped before it reaches a cairo/pango allocation.
+#define MAX_TEXT_BYTES     4096   // a label never carries a page of text
+#define MAX_BARCODE_BYTES  1024   // Code 128 / ITF / QR payloads are short
+
+// Clamp an object's pixel box to the canvas so a layer surface can never be
+// larger than the label itself.
+static void clamp_box(int *w, int *h, int max_w, int max_h) {
+    if (*w > max_w) *w = max_w;
+    if (*h > max_h) *h = max_h;
+}
+
 static void draw_text_object(cairo_t *cr,
                              const text_object_t *obj,
-                             const label_record_t *rec) {
+                             const label_record_t *rec,
+                             int canvas_w, int canvas_h) {
     int x  = twips_to_px(obj->bounds.x);
     int y  = twips_to_px(obj->bounds.y);
     int w  = twips_to_px(obj->bounds.w);
     int h  = twips_to_px(obj->bounds.h);
     if (w <= 0 || h <= 0) return;
+    clamp_box(&w, &h, canvas_w, canvas_h);
 
     // Substitute from record: DYMO replaces all segments with the ObjectData
     // text, keeping the first segment's style.
@@ -86,6 +101,12 @@ static void draw_text_object(cairo_t *cr,
         }
     }
     if (!text) return;
+    if (strlen(text) > MAX_TEXT_BYTES) {
+        LOG_WARN("text object %s: %zu bytes exceeds %d; skipping",
+                 obj->name ? obj->name : "?", strlen(text), MAX_TEXT_BYTES);
+        free(text);
+        return;
+    }
 
     const char *family = proto ? proto->family : "Arial";
     double size_pt     = proto ? proto->size_pt : 8.0;
@@ -195,15 +216,30 @@ static cairo_surface_t *make_qr(const char *text, int px_w, int px_h) {
                                      QR_MODE_8, 1);
     if (!qr) return NULL;
     int size = (px_w < px_h) ? px_w : px_h;
+    // The box must hold at least one pixel per module. Previously module_px
+    // was clamped up to 1 while qr_size stayed larger than `size`, making
+    // `offset` negative and the fill loop below write before and after the
+    // surface's heap buffer. A box too small for the symbol is unprintable
+    // anyway, so skip it.
+    if (size < qr->width) {
+        LOG_WARN("QR box %dpx is smaller than the %d-module symbol; skipping",
+                 size, qr->width);
+        QRcode_free(qr);
+        return NULL;
+    }
     cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_A8, size, size);
+    if (cairo_surface_status(s) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(s);
+        QRcode_free(qr);
+        return NULL;
+    }
     unsigned char *data = cairo_image_surface_get_data(s);
     int stride = cairo_image_surface_get_stride(s);
 
     // Map QR modules to pixels via integer scaling (nearest-neighbor).
     int module_px = size / qr->width;
-    if (module_px < 1) module_px = 1;
     int qr_size = module_px * qr->width;
-    int offset = (size - qr_size) / 2;
+    int offset = (size - qr_size) / 2;  // >= 0 by the check above
 
     memset(data, 0, stride * size);
     for (int y = 0; y < qr->width; y++) {
@@ -228,15 +264,22 @@ static cairo_surface_t *make_qr(const char *text, int px_w, int px_h) {
 
 static void draw_barcode_object(cairo_t *cr,
                                 const barcode_object_t *obj,
-                                const label_record_t *rec) {
+                                const label_record_t *rec,
+                                int canvas_w, int canvas_h) {
     int x = twips_to_px(obj->bounds.x);
     int y = twips_to_px(obj->bounds.y);
     int w = twips_to_px(obj->bounds.w);
     int h = twips_to_px(obj->bounds.h);
     if (w <= 0 || h <= 0) return;
+    clamp_box(&w, &h, canvas_w, canvas_h);
 
     const char *raw = rec ? record_get(rec, obj->name) : NULL;
     if (!raw || !*raw) raw = obj->text ? obj->text : "";
+    if (strlen(raw) > MAX_BARCODE_BYTES) {
+        LOG_WARN("barcode object %s: %zu bytes exceeds %d; skipping",
+                 obj->name ? obj->name : "?", strlen(raw), MAX_BARCODE_BYTES);
+        return;
+    }
 
     cairo_surface_t *img = NULL;
     int img_w = 0, img_h = 0;
@@ -418,6 +461,12 @@ static cairo_surface_t *render_record(const label_t *label,
     // at save time. This keeps the compositing logic the same for text and
     // barcode layers.
     cairo_surface_t *canvas = cairo_image_surface_create(CAIRO_FORMAT_A8, canvas_w, canvas_h);
+    if (cairo_surface_status(canvas) != CAIRO_STATUS_SUCCESS) {
+        LOG_ERROR("cannot allocate %dx%d canvas: %s", canvas_w, canvas_h,
+                  cairo_status_to_string(cairo_surface_status(canvas)));
+        cairo_surface_destroy(canvas);
+        return NULL;
+    }
     cairo_t *cr = cairo_create(canvas);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     // A8 canvas starts at 0 (white). Objects paint with alpha=1 (black).
@@ -432,8 +481,8 @@ static cairo_surface_t *render_record(const label_t *label,
 
     for (size_t i = 0; i < label->n_objects; i++) {
         const label_object_t *o = &label->objects[i];
-        if (o->kind == OBJ_TEXT) draw_text_object(cr, &o->u.text, rec);
-        else                     draw_barcode_object(cr, &o->u.barcode, rec);
+        if (o->kind == OBJ_TEXT) draw_text_object(cr, &o->u.text, rec, canvas_w, canvas_h);
+        else                     draw_barcode_object(cr, &o->u.barcode, rec, canvas_w, canvas_h);
     }
 
     cairo_destroy(cr);
