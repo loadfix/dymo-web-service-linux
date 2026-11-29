@@ -4,7 +4,7 @@
 
 set -e
 
-CERT_PATH="/etc/dymo-web-service/cert.pem"
+CERT_PATH="/etc/dymo-web-service/ca.pem"
 CERT_NICKNAME="DYMO Web Service (localhost)"
 
 # Check if certificate exists

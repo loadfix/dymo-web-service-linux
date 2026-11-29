@@ -197,6 +197,12 @@ $(LIBRESSL_DIR):
 .PHONY: bootstrap
 bootstrap: $(LIBRESSL_STAMP) $(MONGOOSE_SRC)
 
+# Security regression tests (AddressSanitizer + UBSan + LeakSanitizer).
+# Needs the bundled LibreSSL built first (the HTTPS test links libtls).
+.PHONY: test
+test: $(LIBRESSL_STAMP)
+	$(MAKE) -C tests run
+
 .PHONY: clean
 clean:
 	rm -rf $(BUILD_DIR)

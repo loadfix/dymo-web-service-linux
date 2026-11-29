@@ -31,3 +31,6 @@
 .vscode/
 .idea/
 compile_commands.json
+
+# Test binaries
+/tests/bin/

@@ -140,8 +140,12 @@ The `postinst` script creates:
 
 - a `dymoweb` system user (no supplementary groups — `/usr/bin/lp` works
   over a UNIX-domain socket without `lp` group membership),
-- a self-signed TLS cert at `/etc/dymo-web-service/cert.pem` (valid for
-  `localhost` and `127.0.0.1`, 10-year expiry),
+- a local TLS CA at `/etc/dymo-web-service/ca.pem` and a leaf cert/key at
+  `/etc/dymo-web-service/{cert,key}.pem`. The leaf is scoped to `localhost`
+  and `127.0.0.1` only (`CA:FALSE`, `serverAuth`); the CA's private key is
+  **generated and destroyed during install**, so the daemon can only ever
+  present a certificate for localhost, never for a real website. You import
+  `ca.pem` (which has no key on disk), not `cert.pem`.
 - `/var/log/dymo-web-service/` (0700, owned by `dymoweb`),
 - a systemd unit at `/lib/systemd/system/dymo-web-service.service`
   (hardened: `ProtectSystem=strict`, empty `CapabilityBoundingSet`,
@@ -149,14 +153,17 @@ The `postinst` script creates:
 
 ### Two manual steps after install
 
-**1. Trust the cert.** The daemon serves HTTPS with a self-signed cert.
-Browsers block same-origin mixed content and the DYMO framework probes
-HTTPS before HTTP, so the cert has to be pre-trusted:
+**1. Trust the CA.** The daemon serves HTTPS with a leaf cert signed by a
+local CA created at install. Browsers block same-origin mixed content and the
+DYMO framework probes HTTPS before HTTP, so the CA has to be pre-trusted.
+Import `ca.pem` — not `cert.pem` — so the key the daemon holds cannot sign for
+any site other than localhost:
 
 - *Firefox:* Settings → Privacy & Security → Certificates → View
-  Certificates → Authorities → Import `/etc/dymo-web-service/cert.pem`.
+  Certificates → Authorities → Import `/etc/dymo-web-service/ca.pem`.
   Check "Trust this CA to identify websites."
-- *Chrome/Chromium:* `chrome://settings/certificates` → Authorities → Import.
+- *Chrome/Chromium:* `chrome://settings/certificates` → Authorities → Import
+  `/etc/dymo-web-service/ca.pem`.
 
 **2. (Optional) install the userscript** at
 `file:///usr/share/dymo-web-service/cellartracker-dymo-linux.user.js`
@@ -182,11 +189,13 @@ sudo systemctl restart dymo-web-service
 | `DYMO_BIND` | `127.0.0.1` | Set to `0.0.0.0` only with `DYMO_ALLOW_LAN=1` (the daemon otherwise refuses to start — **there is no authentication**) |
 | `DYMO_HTTP_PORT` | `41951` | |
 | `DYMO_HTTPS_PORT` | `41952` | |
-| `DYMO_CERT` / `DYMO_KEY` | `/etc/dymo-web-service/{cert,key}.pem` | Regenerate with `openssl req -x509 …` if you need a different CN/SAN |
+| `DYMO_CERT` / `DYMO_KEY` | `/etc/dymo-web-service/{cert,key}.pem` | Leaf cert/key the daemon presents. Regenerate with the CA flow in `postinst` if you need a different CN/SAN |
 | `DYMO_PRINTER` | `LabelWriter-450-Turbo` | CUPS destination (`lpstat -p`) |
 | `DYMO_REPORTED_NAME` | `DYMO LabelWriter 450 Turbo` | Name shown to the browser |
-| `DYMO_ALLOWED_ORIGINS` | `https://www.cellartracker.com` | CORS allowlist (comma-separated). Unknown origins get no CORS headers and the browser blocks the request |
+| `DYMO_ALLOWED_ORIGINS` | `https://www.cellartracker.com` | CORS allowlist (comma-separated). A POST whose `Origin` is set and not on this list is refused with `403` before the body is read; other origins also get no CORS headers |
 | `DYMO_MAX_BODY_BYTES` | `262144` | POSTs larger than this get `413` |
+| `DYMO_CAPTURE` | `1` | Write PrintLabel payloads + PNGs to `DYMO_LOG_DIR`. `0` prints without capturing (renders in private tmp). `--no-capture` is the same as `0` |
+| `DYMO_CAPTURE_RETENTION_DAYS` | `7` | Delete captures older than this before writing a new one; `0` keeps them forever |
 | `DYMO_LOG_DIR` | `/var/log/dymo-web-service` | Per-request subdirs capture the raw payload + rendered PNGs |
 
 ---

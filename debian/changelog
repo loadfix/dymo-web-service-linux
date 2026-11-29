@@ -1,3 +1,20 @@
+dymo-web-service (0.1.2-1) unstable; urgency=high
+
+  * Security: fix a stack buffer overflow in the HTTPS response writer and a
+    heap out-of-bounds write in the QR renderer; both were reachable from a
+    request (see the PR for details).
+  * Security: refuse cross-origin POSTs whose Origin is not allowlisted before
+    parsing the body, so CORS can no longer be bypassed for a drive-by print.
+  * Security: the browser now imports a dedicated CA (ca.pem) whose key is
+    destroyed at install time; the daemon holds only a leaf key scoped to
+    localhost (CA:FALSE, serverAuth).
+  * Harden XML parsing (reject DOCTYPE/entities, clamp numbers and paper size),
+    add per-connection timeouts and a worker cap, prune captured payloads by
+    age, make capture optional without breaking printing, thread dpkg hardening
+    flags through the build, and update bundled mongoose to 7.24.
+
+ -- loadfix <loadfix@users.noreply.github.com>  Sun, 29 Nov 2026 07:40:00 +0000
+
 dymo-web-service (0.1.1-1) unstable; urgency=medium
 
   * HTTPS served via LibreSSL's native libtls API in a dedicated thread.
@@ -10,7 +27,7 @@ dymo-web-service (0.1.1-1) unstable; urgency=medium
     the plain-HTTP listener on port 41951. The mongoose BIO patch is no
     longer applied.
 
- -- loadfix <noreply@anthropic.com>  Tue, 29 Apr 2026 21:30:00 +0000
+ -- loadfix <loadfix@users.noreply.github.com>  Tue, 29 Apr 2026 21:30:00 +0000
 
 dymo-web-service (0.1.0-1) unstable; urgency=medium
 
@@ -18,4 +35,4 @@ dymo-web-service (0.1.0-1) unstable; urgency=medium
   * Bundles mongoose (HTTP) and LibreSSL (TLS, static).
   * Cairo+Pango rendering, libqrencode for QR, hand-rolled ITF/Code128.
 
- -- loadfix <noreply@anthropic.com>  Mon, 27 Apr 2026 20:00:00 +0000
+ -- loadfix <loadfix@users.noreply.github.com>  Mon, 27 Apr 2026 20:00:00 +0000

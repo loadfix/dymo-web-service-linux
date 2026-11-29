@@ -13,6 +13,12 @@ ExecStart=/usr/bin/dymo-web-service
 Restart=on-failure
 RestartSec=2
 
+# --- Resource limits ---
+# Belt-and-braces against a malformed-label memory spike or a connection
+# flood; the daemon also clamps canvas size and caps workers internally.
+MemoryMax=256M
+TasksMax=64
+
 # --- Filesystem ---
 ProtectSystem=strict
 ProtectHome=true
