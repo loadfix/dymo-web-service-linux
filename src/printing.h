@@ -17,4 +17,8 @@
 // Returns 0 on success, -1 on error.
 int print_label_png(const char *png_path, const char *printer_name);
 
+// Directory for scratch files: DYMO_TMPDIR, else TMPDIR, else /tmp (which is
+// per-service under systemd PrivateTmp=true).
+const char *print_tmp_dir(void);
+
 #endif

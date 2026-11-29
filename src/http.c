@@ -60,3 +60,22 @@ char *form_get(const char *body, size_t body_len, const char *name) {
     }
     return NULL;
 }
+
+bool origin_allowed(const char *allowlist, const char *origin, size_t olen) {
+    if (!allowlist || !*allowlist || !origin || olen == 0) return false;
+    const char *p = allowlist;
+    while (*p) {
+        // Skip leading whitespace + commas
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        const char *start = p;
+        while (*p && *p != ',') p++;
+        const char *end = p;
+        // Trim trailing whitespace
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        size_t len = (size_t)(end - start);
+        if (len == olen && memcmp(start, origin, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}

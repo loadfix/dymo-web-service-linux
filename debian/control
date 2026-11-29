@@ -1,7 +1,7 @@
 Source: dymo-web-service
 Section: utils
 Priority: optional
-Maintainer: loadfix <noreply@anthropic.com>
+Maintainer: loadfix <loadfix@users.noreply.github.com>
 Build-Depends: debhelper-compat (= 13),
                build-essential,
                pkg-config,

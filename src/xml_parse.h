@@ -7,6 +7,12 @@
 
 // --- Geometry -------------------------------------------------------------
 
+// Bounds on the paper rectangle (and on object boxes) accepted from label
+// XML, in twips (1/1440 in). 14 in covers every LabelWriter continuous roll;
+// the minimum keeps the canvas at least a few pixels wide.
+#define DYMO_MAX_PAPER_TWIPS (14.0 * 1440.0)
+#define DYMO_MIN_PAPER_TWIPS 144.0
+
 typedef struct {
     double x, y, w, h;  // twips
 } bounds_t;

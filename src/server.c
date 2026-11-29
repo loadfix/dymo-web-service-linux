@@ -7,27 +7,20 @@
 #include "server.h"
 #include "http.h"
 #include "log.h"
-#include "xml_parse.h"
-#include "render.h"
-#include "printing.h"
+#include "print_job.h"
 #include "tls_server.h"
 
 #include "mongoose.h"
 
 #include <pthread.h>
 
+#include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/types.h>
 #include <time.h>
-#include <unistd.h>
 
 static volatile int g_running = 1;
 
@@ -51,31 +44,15 @@ static void on_sig(int sig) {
 
 // ---- CORS --------------------------------------------------------------
 
-// True iff origin (as presented in the request header) is an exact match
-// for one of the comma-separated entries in the allowlist. Whitespace around
-// entries is tolerated; matching is byte-exact.
-static bool origin_allowed(const char *allowlist, struct mg_str origin) {
-    if (!allowlist || !*allowlist || origin.len == 0) return false;
-    const char *p = allowlist;
-    while (*p) {
-        // Skip leading whitespace + commas
-        while (*p == ' ' || *p == '\t' || *p == ',') p++;
-        const char *start = p;
-        while (*p && *p != ',') p++;
-        const char *end = p;
-        // Trim trailing whitespace
-        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
-        size_t len = (size_t)(end - start);
-        if (len == origin.len && memcmp(start, origin.buf, len) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // Emit CORS headers only when the Origin is explicitly allowed. No wildcard
 // fallback — an unknown origin gets no CORS headers and the browser blocks
-// the response. This closes the drive-by-print attack surface.
+// the response.
+//
+// NOTE: CORS alone does NOT stop a drive-by print. A form-encoded POST is a
+// CORS "simple request": the browser sends it without a preflight and only
+// withholds the response afterwards. So the POST handlers below also refuse
+// (403) any request whose Origin header is present and not allowlisted,
+// before the body is parsed. See post_origin_ok().
 //
 // Chrome's Private Network Access (PNA) treats public-origin → loopback
 // requests as crossing a network boundary; the browser issues a preflight
@@ -87,7 +64,7 @@ static void cors_headers(struct mg_connection *c, struct mg_http_message *hm,
                          const server_cfg_t *cfg) {
     struct mg_str *origin = mg_http_get_header(hm, "Origin");
     if (!origin || origin->len == 0) return;  // not a cross-origin request
-    if (!origin_allowed(cfg->allowed_origins, *origin)) return;
+    if (!origin_allowed(cfg->allowed_origins, origin->buf, origin->len)) return;
 
     // Headers that belong on EVERY CORS response (simple or preflight).
     mg_printf(c, "Access-Control-Allow-Origin: %.*s\r\n",
@@ -105,9 +82,11 @@ static void cors_headers(struct mg_connection *c, struct mg_http_message *hm,
         // Echo the browser's requested headers verbatim. DYMO's framework
         // sends custom headers (e.g. "Connection-Type") that we can't
         // enumerate up-front; a literal "*" is illegal with Allow-Credentials,
-        // so we echo Access-Control-Request-Headers instead.
+        // so we echo Access-Control-Request-Headers instead -- capped, since a
+        // raw client can send any Origin it likes and a multi-KB value is not
+        // a browser preflight.
         struct mg_str *req_hdrs = mg_http_get_header(hm, "Access-Control-Request-Headers");
-        if (req_hdrs && req_hdrs->len > 0) {
+        if (req_hdrs && req_hdrs->len > 0 && req_hdrs->len <= DYMO_MAX_ACRH_ECHO) {
             mg_printf(c, "Access-Control-Allow-Headers: %.*s\r\n",
                       (int)req_hdrs->len, req_hdrs->buf);
         } else {
@@ -242,73 +221,31 @@ static void handle_get_printers(struct mg_connection *c, struct mg_http_message 
     reply_text(c, hm, cfg, 200, "application/xml", xml, (size_t)n);
 }
 
-// Write body content to a file inside capture_dir/<filename>. Open with
-// O_CREAT|O_EXCL|O_NOFOLLOW so we refuse to follow a pre-planted symlink or
-// overwrite an existing file — the capture_dir is freshly mkstemp'd so any
-// existing name indicates an attack attempt rather than a legitimate retry.
-static void dump_to_file(const char *dir, const char *fname, const char *data, size_t len) {
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/%s", dir, fname);
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        LOG_WARN("capture open(%s): %s", path, strerror(errno));
-        return;
-    }
-    if (data && len) {
-        size_t off = 0;
-        while (off < len) {
-            ssize_t w = write(fd, data + off, len - off);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                LOG_WARN("capture write(%s): %s", path, strerror(errno));
-                break;
-            }
-            off += (size_t)w;
-        }
-    }
-    close(fd);
+// A browser always sends Origin on a cross-site POST. If it is present and
+// not on the allowlist, refuse before touching the body: a form-encoded POST
+// needs no preflight, so CORS headers alone would let any page print (the
+// browser would merely hide the "true" response). Requests with no Origin
+// (curl, local tooling) are unaffected.
+static bool post_origin_ok(struct mg_http_message *hm, const server_cfg_t *cfg) {
+    struct mg_str *origin = mg_http_get_header(hm, "Origin");
+    if (!origin || origin->len == 0) return true;
+    return origin_allowed(cfg->allowed_origins, origin->buf, origin->len);
 }
 
-static char *make_capture_dir(const char *base) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    struct tm tm;
-    localtime_r(&ts.tv_sec, &tm);
-    char stamp[64];
-    strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm);
-    char micros[32];
-    snprintf(micros, sizeof(micros), "%06ld", (long)(ts.tv_nsec / 1000));
-
-    size_t plen = strlen(base) + sizeof(stamp) + sizeof(micros) + 16;
-    char *path = malloc(plen);
-    if (!path) return NULL;
-    snprintf(path, plen, "%s/printlabel-%s-%s", base, stamp, micros);
-
-    // "mkdir -p base" — but report the failure if it's not EEXIST so a broken
-    // log dir (disk full, wrong perms) shows up in the journal instead of
-    // silently losing captures.
-    if (mkdir(base, 0750) != 0 && errno != EEXIST) {
-        LOG_WARN("mkdir %s: %s", base, strerror(errno));
-        free(path);
-        return NULL;
-    }
-    // Per-request dirs are 0700: only the daemon reads them. Captured label
-    // payloads may contain customer data (names, addresses) — widening the
-    // mode to group-readable via 0750 would leak that to anyone in `adm`.
-    if (mkdir(path, 0700) != 0) {
-        LOG_WARN("mkdir %s: %s", path, strerror(errno));
-        free(path);
-        return NULL;
-    }
-    return path;
+static void reply_forbidden_origin(struct mg_connection *c, struct mg_http_message *hm,
+                                   const server_cfg_t *cfg) {
+    struct mg_str *origin = mg_http_get_header(hm, "Origin");
+    LOG_WARN("refusing POST %.*s from origin %.*s (not in allowlist)",
+             (int)hm->uri.len, hm->uri.buf,
+             origin ? (int)origin->len : 0, origin ? origin->buf : "");
+    const char *msg = "origin not allowed\n";
+    reply_text(c, hm, cfg, 403, "text/plain; charset=utf-8", msg, strlen(msg));
 }
 
 static void handle_print_label(struct mg_connection *c, struct mg_http_message *hm,
                                const server_cfg_t *cfg) {
-    // Body-size cap. The caller might have set Content-Length to a value
-    // within the global mongoose cap but we still want a tighter per-endpoint
-    // limit. A legitimate CellarTracker label set is well under 50 KiB; the
-    // default cap is 256 KiB which leaves plenty of headroom.
+    // Body-size cap. mongoose has already buffered the body (up to its own
+    // MG_MAX_RECV_SIZE); enforce the configured, tighter per-endpoint limit.
     if (hm->body.len > cfg->max_body_bytes) {
         LOG_WARN("PrintLabel body %zu bytes exceeds cap %zu",
                  hm->body.len, cfg->max_body_bytes);
@@ -316,73 +253,7 @@ static void handle_print_label(struct mg_connection *c, struct mg_http_message *
         reply_text(c, hm, cfg, 413, "text/plain; charset=utf-8", msg, strlen(msg));
         return;
     }
-
-    // Pull out the four form fields.
-    char *printer_name  = form_get(hm->body.buf, hm->body.len, "printerName");
-    char *label_xml     = form_get(hm->body.buf, hm->body.len, "labelXml");
-    char *print_params  = form_get(hm->body.buf, hm->body.len, "printParamsXml");
-    char *label_set_xml = form_get(hm->body.buf, hm->body.len, "labelSetXml");
-
-    // Always capture payloads to logs/ if enabled; this has no observable
-    // effect on the printer and makes debugging vastly easier.
-    char *capture_dir = NULL;
-    if (cfg->capture_payloads && cfg->log_dir) {
-        capture_dir = make_capture_dir(cfg->log_dir);
-        if (capture_dir) {
-            dump_to_file(capture_dir, "printerName.txt",
-                         printer_name ? printer_name : "",
-                         printer_name ? strlen(printer_name) : 0);
-            dump_to_file(capture_dir, "label.xml",
-                         label_xml ? label_xml : "",
-                         label_xml ? strlen(label_xml) : 0);
-            dump_to_file(capture_dir, "printParams.xml",
-                         print_params ? print_params : "",
-                         print_params ? strlen(print_params) : 0);
-            dump_to_file(capture_dir, "labelSet.xml",
-                         label_set_xml ? label_set_xml : "",
-                         label_set_xml ? strlen(label_set_xml) : 0);
-            LOG_INFO("captured PrintLabel payload to %s", capture_dir);
-        }
-    }
-
-    bool ok = false;
-    if (label_xml && label_set_xml && capture_dir) {
-        label_t *label = parse_label_xml(label_xml, strlen(label_xml));
-        label_set_t *set = parse_label_set_xml(label_set_xml, strlen(label_set_xml));
-        if (label && set) {
-            char **paths = NULL;
-            size_t n = 0;
-            if (render_all(label, set, capture_dir, &paths, &n) == 0 && n > 0) {
-                // Report success only if *every* label print succeeds. A single
-                // CUPS failure (e.g. printer offline) surfaces as HTTP 500 so
-                // CellarTracker's UI can reflect reality instead of reporting
-                // a fake success and losing the user's job.
-                bool all_ok = true;
-                for (size_t i = 0; i < n; i++) {
-                    if (print_label_png(paths[i], cfg->printer_name) != 0) {
-                        all_ok = false;
-                    } else {
-                        LOG_INFO("printed %s", paths[i]);
-                    }
-                    free(paths[i]);
-                }
-                free(paths);
-                ok = all_ok;
-            }
-        } else {
-            LOG_WARN("label XML parse failed (label=%p, set=%p)",
-                     (void*)label, (void*)set);
-        }
-        if (label) label_free(label);
-        if (set) label_set_free(set);
-    }
-
-    free(printer_name);
-    free(label_xml);
-    free(print_params);
-    free(label_set_xml);
-    free(capture_dir);
-
+    bool ok = print_job_run(cfg, hm->body.buf, hm->body.len);
     if (ok) {
         reply_200_plain(c, hm, cfg, "true");
     } else {
@@ -442,6 +313,10 @@ static void handle_http(struct mg_connection *c, int ev, void *ev_data) {
             handle_get_printers(c, hm, cfg);
             return;
         }
+        if (method_is(hm, "POST") && !post_origin_ok(hm, cfg)) {
+            reply_forbidden_origin(c, hm, cfg);
+            return;
+        }
         if (method_is(hm, "POST") && uri_eq(hm, "/DYMO/DLS/Printing/PrintLabel")) {
             handle_print_label(c, hm, cfg);
             return;
@@ -478,15 +353,27 @@ static void handle_http_plain(struct mg_connection *c, int ev, void *ev_data) {
         struct mg_http_message *hm = (struct mg_http_message *)ev_data;
 
         // Build Location: https://<Host without :port>:<https_port><uri>
+        // The Host header is attacker-controlled; only accept a plain
+        // hostname / IPv4 literal shape so the redirect cannot point at an
+        // arbitrary site or smuggle characters into the header. Anything
+        // else falls back to the loopback address.
         struct mg_str *host_hdr = mg_http_get_header(hm, "Host");
         char host[256] = "127.0.0.1";
         if (host_hdr && host_hdr->len > 0 && host_hdr->len < sizeof(host)) {
             size_t n = host_hdr->len;
-            memcpy(host, host_hdr->buf, n);
-            host[n] = '\0';
             // Strip an existing :port so we can substitute ours.
-            char *colon = strrchr(host, ':');
-            if (colon) *colon = '\0';
+            for (size_t i = 0; i < n; i++) {
+                if (host_hdr->buf[i] == ':') { n = i; break; }
+            }
+            bool clean = n > 0;
+            for (size_t i = 0; clean && i < n; i++) {
+                unsigned char ch = (unsigned char)host_hdr->buf[i];
+                if (!(isalnum(ch) || ch == '.' || ch == '-')) clean = false;
+            }
+            if (clean) {
+                memcpy(host, host_hdr->buf, n);
+                host[n] = '\0';
+            }
         }
 
         if (method_is(hm, "GET") || method_is(hm, "HEAD") || method_is(hm, "OPTIONS")) {

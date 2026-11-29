@@ -71,7 +71,7 @@ static cairo_surface_t *resize_nearest(cairo_surface_t *src, int new_w, int new_
 // Pick a temp directory that the daemon can actually write to. With systemd
 // PrivateTmp=true our /tmp is a per-service private namespace, which is the
 // safest default. Fall back to DYMO_TMPDIR / $TMPDIR only if explicitly set.
-static const char *tmp_dir(void) {
+const char *print_tmp_dir(void) {
     const char *p = getenv("DYMO_TMPDIR");
     if (p && *p) return p;
     p = getenv("TMPDIR");
@@ -115,7 +115,7 @@ static char *prepare_print_png(const char *input_png) {
     if (rotated) cairo_surface_destroy(rotated);
     cairo_surface_destroy(src);
 
-    const char *base = tmp_dir();
+    const char *base = print_tmp_dir();
     // Permissions 0700 on our sub-dir so other local users can't enumerate or
     // plant files even if /tmp isn't PrivateTmp'd.
     char dir[512];

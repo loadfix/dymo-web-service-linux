@@ -32,13 +32,13 @@ LIBRESSL_URL     := https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/$(LIBRESSL_TARB
 # mongoose is a single-file amalgamation; we pin to a specific commit SHA to
 # freeze the content. The repo tags (7.x) are human-readable and resolvable
 # to the same commit.
-MONGOOSE_VERSION := 7.21
-MONGOOSE_SHA     := b1c2ffe1a0aa13e3d94075b1a2c66b8b43ac9116
+MONGOOSE_VERSION := 7.24
+MONGOOSE_SHA     := 91b87a6bd8568f101680d4fc0db3d8773f74eb6c
 MONGOOSE_URL     := https://raw.githubusercontent.com/cesanta/mongoose/$(MONGOOSE_SHA)
 # Hashes of the two files at the pinned commit (sha256). If these drift, the
 # upstream mirror has been tampered with — the build fails closed.
-MONGOOSE_C_SHA256 := cb23c6e2782eb6a115beb0bb41d66dfb31ccf9eeb4b0950788895dc9963ccda3
-MONGOOSE_H_SHA256 := 008e31c8006e42983e0f3d7efbf123101de817d9eabe55a2c051159d2da59f19
+MONGOOSE_C_SHA256 := e9da98e6b76b15b8955802ee6b8aa7c8be00f691d52f6212ff9299b244ca2018
+MONGOOSE_H_SHA256 := d12bfdd9dcc88df21825bd6e93577177714b0d42f601af94e56c6f4512a97d3c
 
 # ---------------------------------------------------------------------------
 # Derived paths
@@ -79,16 +79,23 @@ MONGOOSE_FLAGS   := \
 	-DMG_ENABLE_PACKED_FS=0 \
 	-DMG_ENABLE_DIRLIST=0
 
+# $(CPPFLAGS)/$(CFLAGS)/$(LDFLAGS) are appended so the hardening flags that
+# dpkg-buildflags exports under debian/rules' `hardening=+all` (stack
+# protector, _FORTIFY_SOURCE, RELRO/BIND_NOW, PIE, -fstack-clash-protection,
+# -fcf-protection) actually reach the compiler and linker. Previously these
+# variables were ignored and the binary only got whatever the distro's gcc
+# enables by default.
 CFLAGS_BASE      := $(STD_FLAGS) $(WARN_FLAGS) $(OPT_FLAGS) \
 	$(MONGOOSE_FLAGS) \
 	-Isrc \
 	-I$(MONGOOSE_DIR) \
 	-I$(LIBRESSL_PREFIX)/include \
-	$(PKG_CFLAGS)
+	$(PKG_CFLAGS) \
+	$(CPPFLAGS) $(CFLAGS)
 
 # Static-link LibreSSL; dynamic-link everything else. -lpthread for mongoose,
 # -ldl for glibc fallbacks pulled in by LibreSSL, -lm for Cairo.
-LDFLAGS_BASE     :=
+LDFLAGS_BASE     := $(LDFLAGS)
 LDLIBS_BASE      := \
 	$(LIBRESSL_LIBS) \
 	$(PKG_LIBS) \
@@ -107,6 +114,7 @@ SRC_FILES := \
 	src/render.c \
 	src/barcode.c \
 	src/printing.c \
+	src/print_job.c \
 	src/log.c
 
 OBJ_FILES := $(patsubst %.c,$(BUILD_DIR)/%.o,$(SRC_FILES)) \
@@ -132,7 +140,7 @@ $(BUILD_DIR)/%.o: %.c | $(LIBRESSL_STAMP) $(MONGOOSE_SRC)
 # Mongoose has its own compile unit — its warnings are noisy, so relax flags.
 $(BUILD_DIR)/third_party/mongoose/mongoose.o: $(MONGOOSE_SRC) $(LIBRESSL_STAMP)
 	@mkdir -p $(dir $@)
-	$(CC) $(STD_FLAGS) $(OPT_FLAGS) $(MONGOOSE_FLAGS) \
+	$(CC) $(STD_FLAGS) $(OPT_FLAGS) $(MONGOOSE_FLAGS) $(CPPFLAGS) $(CFLAGS) \
 		-I$(MONGOOSE_DIR) -I$(LIBRESSL_PREFIX)/include \
 		-Wno-unused-function -Wno-unused-variable -Wno-sign-compare \
 		-c -o $@ $<
@@ -188,6 +196,12 @@ $(LIBRESSL_DIR):
 
 .PHONY: bootstrap
 bootstrap: $(LIBRESSL_STAMP) $(MONGOOSE_SRC)
+
+# Security regression tests (AddressSanitizer + UBSan + LeakSanitizer).
+# Needs the bundled LibreSSL built first (the HTTPS test links libtls).
+.PHONY: test
+test: $(LIBRESSL_STAMP)
+	$(MAKE) -C tests run
 
 .PHONY: clean
 clean:

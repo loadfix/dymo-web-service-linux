@@ -34,6 +34,10 @@ static void usage(const char *argv0) {
         "  --log-dir DIR          Directory for captured payloads\n"
         "                         (default: /var/log/dymo-web-service)\n"
         "  --no-capture           Don't write PrintLabel payloads to log-dir\n"
+        "                         (printing still works; PNGs go to private tmp)\n"
+        "  --capture-retention-days N\n"
+        "                         Delete captures older than N days before\n"
+        "                         writing a new one; 0 keeps forever (default: 7)\n"
         "  --verbose              Enable DEBUG-level logs from the daemon\n"
         "  --debug                Also dump full request/response headers\n"
         "                         (implies --verbose; noisy)\n"
@@ -85,6 +89,7 @@ int main(int argc, char **argv) {
         .reported_name    = env_or_default("DYMO_REPORTED_NAME", "DYMO LabelWriter 450 Turbo"),
         .log_dir          = env_or_default("DYMO_LOG_DIR", "/var/log/dymo-web-service"),
         .capture_payloads = true,
+        .capture_retention_days = 7,
         .allowed_origins  = env_or_default("DYMO_ALLOWED_ORIGINS",
                                            "https://www.cellartracker.com"),
         .allow_lan        = env_flag("DYMO_ALLOW_LAN"),
@@ -112,6 +117,17 @@ int main(int argc, char **argv) {
         if (m == (size_t)-1) { fprintf(stderr, "invalid DYMO_MAX_BODY_BYTES: %s\n", env_max); return 2; }
         cfg.max_body_bytes = m;
     }
+    const char *env_capture = getenv("DYMO_CAPTURE");
+    if (env_capture && *env_capture) cfg.capture_payloads = env_flag("DYMO_CAPTURE");
+    const char *env_retention = getenv("DYMO_CAPTURE_RETENTION_DAYS");
+    if (env_retention) {
+        size_t d = parse_size(env_retention);
+        if (d == (size_t)-1 || d > 36500) {
+            fprintf(stderr, "invalid DYMO_CAPTURE_RETENTION_DAYS: %s\n", env_retention);
+            return 2;
+        }
+        cfg.capture_retention_days = (int)d;
+    }
 
     static struct option opts[] = {
         {"bind",            required_argument, 0, 'b'},
@@ -126,6 +142,7 @@ int main(int argc, char **argv) {
         {"max-body-bytes",  required_argument, 0, 'M'},
         {"log-dir",         required_argument, 0, 'L'},
         {"no-capture",      no_argument,       0, 'C'},
+        {"capture-retention-days", required_argument, 0, 'R'},
         {"verbose",         no_argument,       0, 'v'},
         {"debug",           no_argument,       0, 'd'},
         {"help",            no_argument,       0, 'h'},
@@ -133,7 +150,7 @@ int main(int argc, char **argv) {
     };
 
     int c;
-    while ((c = getopt_long(argc, argv, "b:AH:S:c:k:p:n:O:M:L:Cvdh", opts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "b:AH:S:c:k:p:n:O:M:L:CR:vdh", opts, NULL)) != -1) {
         switch (c) {
             case 'b': cfg.bind_addr = optarg; break;
             case 'A': cfg.allow_lan = true; break;
@@ -159,6 +176,14 @@ int main(int argc, char **argv) {
             } break;
             case 'L': cfg.log_dir = optarg; break;
             case 'C': cfg.capture_payloads = false; break;
+            case 'R': {
+                size_t d = parse_size(optarg);
+                if (d == (size_t)-1 || d > 36500) {
+                    fprintf(stderr, "invalid --capture-retention-days: %s\n", optarg);
+                    return 2;
+                }
+                cfg.capture_retention_days = (int)d;
+            } break;
             case 'v': log_set_level(LOG_LVL_DEBUG); break;
             case 'd': cfg.debug = true; log_set_level(LOG_LVL_DEBUG); break;
             case 'h': usage(argv[0]); return 0;

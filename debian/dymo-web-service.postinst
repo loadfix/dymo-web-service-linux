@@ -7,6 +7,7 @@ CONFDIR=/etc/dymo-web-service
 LOGDIR=/var/log/dymo-web-service
 CERT=$CONFDIR/cert.pem
 KEY=$CONFDIR/key.pem
+CA=$CONFDIR/ca.pem
 
 case "$1" in
     configure)
@@ -29,28 +30,62 @@ case "$1" in
         chown "$USER:$USER" "$LOGDIR"
         chmod 0700 "$LOGDIR"
 
-        # Generate a self-signed cert on first install only.
+        # Generate the TLS material on first install only.
+        #
+        # The browser has to trust a CA to accept the daemon's HTTPS cert, and
+        # a CA a browser trusts can vouch for ANY site. So we do NOT hand the
+        # daemon a CA key: we mint a throwaway CA, sign a leaf (CA:FALSE,
+        # serverAuth, SAN localhost/127.0.0.1) with it, give the daemon only
+        # the LEAF key, and destroy the CA key immediately. The user imports
+        # ca.pem (which has no on-disk key the network-facing daemon can read),
+        # not cert.pem. If the leaf key ever leaks, the attacker can only
+        # impersonate localhost, never a real website.
         if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
             umask 077
-            openssl req -x509 -newkey rsa:2048 -sha256 \
-                -keyout "$KEY" -out "$CERT" \
-                -days 3650 -nodes \
-                -subj "/CN=dymo-web-service.localhost" \
-                -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
-                >/dev/null 2>&1 || {
-                    echo "warning: failed to generate TLS cert; you'll need to do it manually" >&2
-                }
-            chown root:"$USER" "$CERT" "$KEY"
-            chmod 0644 "$CERT"
-            chmod 0640 "$KEY"
+            CA_KEY=$(mktemp "$CONFDIR/ca-key.XXXXXX")
+            gen_ok=1
+            {
+                # 1. throwaway CA
+                openssl req -x509 -newkey rsa:2048 -sha256 -nodes \
+                    -keyout "$CA_KEY" -out "$CA" -days 3650 \
+                    -subj "/CN=dymo-web-service local CA" \
+                    -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+                    -addext "keyUsage=critical,keyCertSign" &&
+                # 2. leaf key + CSR
+                openssl req -newkey rsa:2048 -sha256 -nodes \
+                    -keyout "$KEY" -out "$CONFDIR/leaf.csr" \
+                    -subj "/CN=dymo-web-service.localhost" &&
+                # 3. sign the leaf as an end-entity server cert
+                openssl x509 -req -in "$CONFDIR/leaf.csr" \
+                    -CA "$CA" -CAkey "$CA_KEY" -CAcreateserial \
+                    -out "$CERT" -days 3650 -sha256 \
+                    -extfile /dev/stdin <<-EXT
+				basicConstraints=critical,CA:FALSE
+				keyUsage=critical,digitalSignature,keyEncipherment
+				extendedKeyUsage=serverAuth
+				subjectAltName=DNS:localhost,IP:127.0.0.1
+				EXT
+            } >/dev/null 2>&1 || gen_ok=0
+            # The CA key never persists: the daemon must not be able to read a
+            # key that can sign for arbitrary hosts.
+            rm -f "$CA_KEY" "$CONFDIR/leaf.csr" "$CONFDIR/ca.srl"
+            if [ "$gen_ok" = 1 ]; then
+                # Leaf key readable only by root + the daemon group; public
+                # certs world-readable.
+                chown root:"$USER" "$CERT" "$KEY" "$CA"
+                chmod 0644 "$CERT" "$CA"
+                chmod 0640 "$KEY"
+            else
+                echo "warning: failed to generate TLS cert; generate one manually" >&2
+            fi
         fi
 
         echo ""
         echo "dymo-web-service installed."
         echo ""
         echo "Next step:"
-        echo "  Import the TLS cert into your browser:"
-        echo "     $CERT"
+        echo "  Import the CA certificate into your browser (NOT cert.pem):"
+        echo "     $CA"
         echo ""
         echo "Then visit https://www.cellartracker.com/dymo.asp and click"
         echo "Check Installation."
